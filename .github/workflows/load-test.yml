@@ -1,0 +1,108 @@
+name: Load Test CI/CD Pipeline
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  load-test:
+    name: Run k6 Load Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. Pull the latest code
+      # ------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # 2. Set up Python and install Flask dependencies
+      # ------------------------------------------------------------------
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # ------------------------------------------------------------------
+      # 3. Start the Flask application in the background
+      # ------------------------------------------------------------------
+      - name: Start Flask application
+        run: |
+          python app.py &
+          echo "APP_PID=$!" >> "$GITHUB_ENV"
+
+      - name: Wait for application to be ready
+        run: |
+          for i in $(seq 1 15); do
+            if curl -sf http://localhost:5000/health; then
+              echo "Application is ready"
+              exit 0
+            fi
+            echo "Waiting for app... attempt $i"
+            sleep 2
+          done
+          echo "Application did not start in time"
+          exit 1
+
+      # ------------------------------------------------------------------
+      # 4. Install k6
+      # ------------------------------------------------------------------
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring \
+            --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 \
+            --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      # ------------------------------------------------------------------
+      # 5. Run the load test
+      #    Thresholds are defined inside load_test.js:
+      #      - p(95) of http_req_duration < 500 ms
+      #      - http_req_failed rate < 1 %
+      #    k6 exits with a non-zero code when any threshold is breached,
+      #    which automatically fails this step and the whole pipeline.
+      # ------------------------------------------------------------------
+      - name: Run k6 load test
+        run: |
+          k6 run \
+            --out json=k6-raw.json \
+            --env BASE_URL=http://localhost:5000 \
+            load_test.js
+
+      # ------------------------------------------------------------------
+      # 6. Upload performance report as a pipeline artifact
+      # ------------------------------------------------------------------
+      - name: Upload performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-performance-report
+          path: |
+            k6-report.html
+            k6-summary.json
+            k6-raw.json
+          retention-days: 30
+
+      # ------------------------------------------------------------------
+      # 7. Stop the Flask application
+      # ------------------------------------------------------------------
+      - name: Stop Flask application
+        if: always()
+        run: |
+          if [ -n "$APP_PID" ]; then
+            kill "$APP_PID" || true
+          fi
